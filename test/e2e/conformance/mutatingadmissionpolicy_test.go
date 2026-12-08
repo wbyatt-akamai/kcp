@@ -214,6 +214,7 @@ func TestMutatingAdmissionPolicyCrossWorkspaceAPIBinding(t *testing.T) {
 	orgPath, _ := kcptesting.NewWorkspaceFixture(t, server, core.RootCluster.Path(), kcptesting.WithType(core.RootCluster.Path(), "organization"))
 	sourcePath, _ := kcptesting.NewWorkspaceFixture(t, server, orgPath)
 	targetPath, _ := kcptesting.NewWorkspaceFixture(t, server, orgPath)
+	otherTargetPath, _ := kcptesting.NewWorkspaceFixture(t, server, orgPath)
 
 	kcpClusterClient, err := kcpclientset.NewForConfig(cfg)
 	require.NoError(t, err, "failed to construct kcp cluster client for server")
@@ -297,31 +298,33 @@ func TestMutatingAdmissionPolicyCrossWorkspaceAPIBinding(t *testing.T) {
 	_, err = kcpClusterClient.Cluster(sourcePath).ApisV1alpha2().APIExports().Create(ctx, cowboysAPIExport, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	t.Logf("Create an APIBinding in workspace %q that points to the cowboybebop export", targetPath)
-	apiBinding := &apisv1alpha2.APIBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "cowboys",
-		},
-		Spec: apisv1alpha2.APIBindingSpec{
-			Reference: apisv1alpha2.BindingReference{
-				Export: &apisv1alpha2.ExportBindingReference{
-					Path: sourcePath.String(),
-					Name: cowboysAPIExport.Name,
+	for _, path := range []logicalcluster.Path{targetPath, otherTargetPath} {
+		t.Logf("Create an APIBinding in workspace %q that points to the cowboybebop export", path)
+		apiBinding := &apisv1alpha2.APIBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "cowboys",
+			},
+			Spec: apisv1alpha2.APIBindingSpec{
+				Reference: apisv1alpha2.BindingReference{
+					Export: &apisv1alpha2.ExportBindingReference{
+						Path: sourcePath.String(),
+						Name: cowboysAPIExport.Name,
+					},
 				},
 			},
-		},
+		}
+
+		kcptestinghelpers.Eventually(t, func() (bool, string) {
+			_, err := kcpClusterClient.Cluster(path).ApisV1alpha2().APIBindings().Create(ctx, apiBinding, metav1.CreateOptions{})
+			return err == nil, fmt.Sprintf("Error creating APIBinding: %v", err)
+		}, wait.ForeverTestTimeout, time.Millisecond*100)
+
+		t.Logf("Ensure cowboys are served in workspace %q", path)
+		require.Eventually(t, func() bool {
+			_, err := cowbyClusterClient.Cluster(path).WildwestV1alpha1().Cowboys("default").List(ctx, metav1.ListOptions{})
+			return err == nil
+		}, wait.ForeverTestTimeout, 100*time.Millisecond)
 	}
-
-	kcptestinghelpers.Eventually(t, func() (bool, string) {
-		_, err := kcpClusterClient.Cluster(targetPath).ApisV1alpha2().APIBindings().Create(ctx, apiBinding, metav1.CreateOptions{})
-		return err == nil, fmt.Sprintf("Error creating APIBinding: %v", err)
-	}, wait.ForeverTestTimeout, time.Millisecond*100)
-
-	t.Logf("Ensure cowboys are served in target workspace")
-	require.Eventually(t, func() bool {
-		_, err := cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").List(ctx, metav1.ListOptions{})
-		return err == nil
-	}, wait.ForeverTestTimeout, 100*time.Millisecond)
 
 	t.Logf("Installing mutating admission policy into the source workspace")
 	policy := &admissionregistrationv1.MutatingAdmissionPolicy{
@@ -407,6 +410,54 @@ func TestMutatingAdmissionPolicyCrossWorkspaceAPIBinding(t *testing.T) {
 	good, err := cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("good"), metav1.CreateOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "good", good.Spec.Intent)
+
+	t.Logf("Installing mutating admission policy and binding into the target workspace, in addition to the ones in the source workspace")
+	consumerPolicy := &admissionregistrationv1.MutatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "policy-",
+		},
+		Spec: *policy.Spec.DeepCopy(),
+	}
+	consumerPolicy.Spec.Mutations = []admissionregistrationv1.Mutation{
+		{
+			PatchType: admissionregistrationv1.PatchTypeJSONPatch,
+			JSONPatch: &admissionregistrationv1.JSONPatch{
+				Expression: `object.spec.intent == "good" ? [JSONPatch{op: "replace", path: "/spec/intent", value: "better"}] : []`,
+			},
+		},
+	}
+	consumerPolicy, err = kubeClusterClient.Cluster(targetPath).AdmissionregistrationV1().MutatingAdmissionPolicies().Create(ctx, consumerPolicy, metav1.CreateOptions{})
+	require.NoError(t, err, "failed to create MutatingAdmissionPolicy")
+
+	consumerBinding := &admissionregistrationv1.MutatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "binding-",
+		},
+		Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{
+			PolicyName: consumerPolicy.Name,
+		},
+	}
+	_, err = kubeClusterClient.Cluster(targetPath).AdmissionregistrationV1().MutatingAdmissionPolicyBindings().Create(ctx, consumerBinding, metav1.CreateOptions{})
+	require.NoError(t, err, "failed to create MutatingAdmissionPolicyBinding")
+
+	t.Logf("Verifying that creating bad cowboy in target workspace is mutated by policy in source workspace, then by policy in target workspace")
+	require.Eventually(t, func() bool {
+		c, err := cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("bad"), metav1.CreateOptions{})
+		if err != nil {
+			t.Logf("Unexpected error when trying to create bad cowboy: %s", err)
+			return false
+		}
+		if c.Spec.Intent != "better" {
+			t.Logf("Cowboy not yet mutated by both policies (intent=%q); the binding may not have propagated", c.Spec.Intent)
+			return false
+		}
+		return true
+	}, wait.ForeverTestTimeout, 1*time.Second)
+
+	t.Logf("Verifying that creating bad cowboy in other target workspace is mutated by policy in source workspace only")
+	c, err = cowbyClusterClient.Cluster(otherTargetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("bad"), metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "good", c.Spec.Intent)
 }
 
 // TODO: Currently MutatingAdmissionPolicy with Params only works with single shard, in the same way ValidatingAdmissionPolicy with Params does.

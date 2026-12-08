@@ -216,6 +216,7 @@ func TestValidatingAdmissionPolicyCrossWorkspaceAPIBinding(t *testing.T) {
 	orgPath, _ := kcptesting.NewWorkspaceFixture(t, server, core.RootCluster.Path(), kcptesting.WithType(core.RootCluster.Path(), "organization"))
 	sourcePath, _ := kcptesting.NewWorkspaceFixture(t, server, orgPath)
 	targetPath, _ := kcptesting.NewWorkspaceFixture(t, server, orgPath)
+	otherTargetPath, _ := kcptesting.NewWorkspaceFixture(t, server, orgPath)
 
 	kcpClusterClient, err := kcpclientset.NewForConfig(cfg)
 	require.NoError(t, err, "failed to construct kcp cluster client for server")
@@ -300,31 +301,33 @@ func TestValidatingAdmissionPolicyCrossWorkspaceAPIBinding(t *testing.T) {
 	_, err = kcpClusterClient.Cluster(sourcePath).ApisV1alpha2().APIExports().Create(ctx, cowboysAPIExport, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	t.Logf("Create an APIBinding in workspace %q that points to the cowboybebop export", targetPath)
-	apiBinding := &apisv1alpha2.APIBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "cowboys",
-		},
-		Spec: apisv1alpha2.APIBindingSpec{
-			Reference: apisv1alpha2.BindingReference{
-				Export: &apisv1alpha2.ExportBindingReference{
-					Path: sourcePath.String(),
-					Name: cowboysAPIExport.Name,
+	for _, path := range []logicalcluster.Path{targetPath, otherTargetPath} {
+		t.Logf("Create an APIBinding in workspace %q that points to the cowboybebop export", path)
+		apiBinding := &apisv1alpha2.APIBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "cowboys",
+			},
+			Spec: apisv1alpha2.APIBindingSpec{
+				Reference: apisv1alpha2.BindingReference{
+					Export: &apisv1alpha2.ExportBindingReference{
+						Path: sourcePath.String(),
+						Name: cowboysAPIExport.Name,
+					},
 				},
 			},
-		},
+		}
+
+		kcptestinghelpers.Eventually(t, func() (bool, string) {
+			_, err := kcpClusterClient.Cluster(path).ApisV1alpha2().APIBindings().Create(ctx, apiBinding, metav1.CreateOptions{})
+			return err == nil, fmt.Sprintf("Error creating APIBinding: %v", err)
+		}, wait.ForeverTestTimeout, time.Millisecond*100)
+
+		t.Logf("Ensure cowboys are served in workspace %q", path)
+		require.Eventually(t, func() bool {
+			_, err := cowbyClusterClient.Cluster(path).WildwestV1alpha1().Cowboys("default").List(ctx, metav1.ListOptions{})
+			return err == nil
+		}, wait.ForeverTestTimeout, 100*time.Millisecond)
 	}
-
-	kcptestinghelpers.Eventually(t, func() (bool, string) {
-		_, err := kcpClusterClient.Cluster(targetPath).ApisV1alpha2().APIBindings().Create(ctx, apiBinding, metav1.CreateOptions{})
-		return err == nil, fmt.Sprintf("Error creating APIBinding: %v", err)
-	}, wait.ForeverTestTimeout, time.Millisecond*100)
-
-	t.Logf("Ensure cowboys are served in target workspace")
-	require.Eventually(t, func() bool {
-		_, err := cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").List(ctx, metav1.ListOptions{})
-		return err == nil
-	}, wait.ForeverTestTimeout, 100*time.Millisecond)
 
 	t.Logf("Installing validating admission policy into the source workspace")
 	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
@@ -412,6 +415,54 @@ func TestValidatingAdmissionPolicyCrossWorkspaceAPIBinding(t *testing.T) {
 
 	t.Logf("Verifying that creating good cowboy resource in target workspace succeeds")
 	_, err = cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("good"), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Logf("Installing validating admission policy and binding into the target workspace, in addition to the ones in the source workspace")
+	consumerPolicy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "policy-",
+		},
+		Spec: *policy.Spec.DeepCopy(),
+	}
+	consumerPolicy.Spec.Validations = []admissionregistrationv1.Validation{{
+		Expression: "!(object.spec.intent in ['bad', 'ugly'])",
+	}}
+	consumerPolicy, err = kubeClusterClient.Cluster(targetPath).AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, consumerPolicy, metav1.CreateOptions{})
+	require.NoError(t, err, "failed to create ValidatingAdmissionPolicy")
+
+	consumerBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "binding-",
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        consumerPolicy.Name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+	_, err = kubeClusterClient.Cluster(targetPath).AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, consumerBinding, metav1.CreateOptions{})
+	require.NoError(t, err, "failed to create ValidatingAdmissionPolicyBinding")
+
+	t.Logf("Verifying that creating ugly cowboy resource in target workspace is rejected by policy in target workspace")
+	require.Eventually(t, func() bool {
+		_, err := cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("ugly"), metav1.CreateOptions{})
+		if errors.IsInvalid(err) && strings.Contains(err.Error(), "failed expression: !(object.spec.intent in ['bad', 'ugly'])") {
+			return true
+		}
+		t.Logf("Ugly cowboy not yet rejected by policy in target workspace: %v", err)
+		return false
+	}, wait.ForeverTestTimeout, 1*time.Second)
+
+	t.Logf("Verifying that creating bad cowboy resource in target workspace is still rejected by policy in source workspace first")
+	_, err = cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("bad"), metav1.CreateOptions{})
+	require.True(t, errors.IsInvalid(err), "expected bad cowboy to be invalid, got: %v", err)
+	require.ErrorContains(t, err, "failed expression: object.spec.intent != 'bad'")
+
+	t.Logf("Verifying that creating good cowboy resource in target workspace still succeeds")
+	_, err = cowbyClusterClient.Cluster(targetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("good"), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Logf("Verifying that creating ugly cowboy resource in other target workspace succeeds (policy in target workspace should not apply here)")
+	_, err = cowbyClusterClient.Cluster(otherTargetPath).WildwestV1alpha1().Cowboys("default").Create(ctx, newCowboy("ugly"), metav1.CreateOptions{})
 	require.NoError(t, err)
 }
 

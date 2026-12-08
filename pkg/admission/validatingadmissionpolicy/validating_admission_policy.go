@@ -49,6 +49,7 @@ import (
 	"github.com/kcp-dev/kcp/pkg/admission/clusterannotation"
 	"github.com/kcp-dev/kcp/pkg/admission/initializers"
 	"github.com/kcp-dev/kcp/pkg/admission/kubequota"
+	"github.com/kcp-dev/kcp/pkg/admission/policyclusters"
 	"github.com/kcp-dev/kcp/pkg/reconciler/dynamicrestmapper"
 )
 
@@ -177,12 +178,24 @@ func (k *KubeValidatingAdmissionPolicy) Validate(ctx context.Context, a admissio
 		return err
 	}
 
-	sourceCluster, err := k.getSourceClusterForGroupResource(cluster.Name, a.GetResource().GroupResource())
+	bindings, err := k.getAPIBindings(cluster.Name)
 	if err != nil {
 		return err
 	}
 
-	hasPolicies, err := k.hasValidatingPolicies(ctx, sourceCluster)
+	for _, policyCluster := range policyclusters.For(cluster.Name, a, bindings) {
+		if err := k.validate(ctx, a, o, policyCluster, cluster.Name); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// validate validates a against the policies of policyClusterName. targetClusterName is the cluster where the object
+// being validated resides.
+func (k *KubeValidatingAdmissionPolicy) validate(ctx context.Context, a admission.Attributes, o admission.ObjectInterfaces, policyClusterName, targetClusterName logicalcluster.Name) error {
+	hasPolicies, err := k.hasValidatingPolicies(ctx, policyClusterName)
 	if err != nil {
 		return err
 	}
@@ -190,33 +203,16 @@ func (k *KubeValidatingAdmissionPolicy) Validate(ctx context.Context, a admissio
 		return nil
 	}
 
-	delegate, err := k.getOrCreateDelegate(sourceCluster, cluster.Name)
+	delegate, err := k.getOrCreateDelegate(policyClusterName, targetClusterName)
 	if err != nil {
 		return err
 	}
 
-	if undo := clusterannotation.Stamp(a, cluster.Name); undo != nil {
+	if undo := clusterannotation.Stamp(a, targetClusterName); undo != nil {
 		defer undo()
 	}
 
 	return delegate.Validate(ctx, a, o)
-}
-
-func (k *KubeValidatingAdmissionPolicy) getSourceClusterForGroupResource(clusterName logicalcluster.Name, groupResource schema.GroupResource) (logicalcluster.Name, error) {
-	objs, err := k.getAPIBindings(clusterName)
-	if err != nil {
-		return "", err
-	}
-
-	for _, apiBinding := range objs {
-		for _, br := range apiBinding.Status.BoundResources {
-			if br.Group == groupResource.Group && br.Resource == groupResource.Resource {
-				return logicalcluster.Name(apiBinding.Status.APIExportClusterName), nil
-			}
-		}
-	}
-
-	return clusterName, nil
 }
 
 func (k *KubeValidatingAdmissionPolicy) hasValidatingPolicies(ctx context.Context, clusterName logicalcluster.Name) (bool, error) {

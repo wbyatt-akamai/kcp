@@ -55,6 +55,7 @@ import (
 	"github.com/kcp-dev/kcp/pkg/admission/clusterannotation"
 	"github.com/kcp-dev/kcp/pkg/admission/initializers"
 	"github.com/kcp-dev/kcp/pkg/admission/kubequota"
+	"github.com/kcp-dev/kcp/pkg/admission/policyclusters"
 	"github.com/kcp-dev/kcp/pkg/contextmanager"
 	kcpfeatures "github.com/kcp-dev/kcp/pkg/features"
 	"github.com/kcp-dev/kcp/pkg/reconciler/dynamicrestmapper"
@@ -214,14 +215,26 @@ func (k *KubeMutatingAdmissionPolicy) Admit(ctx context.Context, a admission.Att
 		return nil
 	}
 
-	sourceCluster, err := k.getSourceClusterForGroupResource(cluster.Name, a.GetResource().GroupResource())
+	bindings, err := k.getAPIBindings(cluster.Name)
 	if err != nil {
 		return err
 	}
 
+	for _, policyCluster := range policyclusters.For(cluster.Name, a, bindings) {
+		if err := k.admit(ctx, a, o, policyCluster, cluster.Name); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// admit mutates a with the policies of policyClusterName. targetClusterName is the cluster where the object being
+// mutated resides.
+func (k *KubeMutatingAdmissionPolicy) admit(ctx context.Context, a admission.Attributes, o admission.ObjectInterfaces, policyClusterName, targetClusterName logicalcluster.Name) error {
 	// Only spin up a MAP delegate when needed, because MAP requires the
 	// TypeConverterManager, which polls the OpenAPI endpoint every 5s.
-	hasPolicies, err := k.hasMutatingPolicies(ctx, sourceCluster)
+	hasPolicies, err := k.hasMutatingPolicies(ctx, policyClusterName)
 	if err != nil {
 		return err
 	}
@@ -229,33 +242,16 @@ func (k *KubeMutatingAdmissionPolicy) Admit(ctx context.Context, a admission.Att
 		return nil
 	}
 
-	delegate, err := k.getOrCreateDelegate(sourceCluster, cluster.Name)
+	delegate, err := k.getOrCreateDelegate(policyClusterName, targetClusterName)
 	if err != nil {
 		return err
 	}
 
-	if undo := clusterannotation.Stamp(a, cluster.Name); undo != nil {
+	if undo := clusterannotation.Stamp(a, targetClusterName); undo != nil {
 		defer undo()
 	}
 
 	return delegate.Admit(ctx, a, o)
-}
-
-func (k *KubeMutatingAdmissionPolicy) getSourceClusterForGroupResource(clusterName logicalcluster.Name, groupResource schema.GroupResource) (logicalcluster.Name, error) {
-	objs, err := k.getAPIBindings(clusterName)
-	if err != nil {
-		return "", err
-	}
-
-	for _, apiBinding := range objs {
-		for _, br := range apiBinding.Status.BoundResources {
-			if br.Group == groupResource.Group && br.Resource == groupResource.Resource {
-				return logicalcluster.Name(apiBinding.Status.APIExportClusterName), nil
-			}
-		}
-	}
-
-	return clusterName, nil
 }
 
 // hasMutatingPolicies returns true if the given cluster has any MutatingAdmissionPolicy or MutatingAdmissionPolicyBinding.

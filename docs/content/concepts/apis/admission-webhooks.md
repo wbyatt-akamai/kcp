@@ -77,4 +77,16 @@ When the user creates the cowboy in the consumer workspace, the `ValidatingAdmis
 
 This ensures that API providers can enforce consistent validation rules across all consumers of their APIs.
 
+### Consumer Policies
+
+!!! note
+    Consumer policies are an alpha feature, enabled with the `ConsumerAdmissionPolicies` feature gate
+    (`--feature-gates=ConsumerAdmissionPolicies=true`) on all shards.
+
+Consumers can add policies of their own for bound resources. `ValidatingAdmissionPolicies` and `MutatingAdmissionPolicies` (with their bindings) in the consumer workspace are evaluated after those of the provider workspace, so they can add to, but never replace, the provider's policies. They only apply to objects in the consumer workspace itself.
+
+In the example above, a `ValidatingAdmissionPolicy` in `root:consumer` that rejects cowboys with `intent: "ugly"` would reject such cowboys in `root:consumer`, while cowboys with `intent: "bad"` would still be rejected by the provider's policy.
+
+This does not extend to webhooks: webhook configurations in the consumer workspace are not called for bound resources.
+
 Lastly, objects in admission review are annotated with the name of the workspace that owns that object. For example, when Widget `b` from `ws3` is being validated, its caught by `ValidatingWebhookConfiguration` or `ValidatingAdmissionPolicy` in `ws1`, but the webhook or policy evaluator will see `kcp.io/cluster: ws3` annotation on the reviewed object.

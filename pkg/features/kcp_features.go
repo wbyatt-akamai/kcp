@@ -65,6 +65,12 @@ const (
 	// alpha: v0.1
 	// Enables migrating logical clusters between shards.
 	LogicalClusterMigration featuregate.Feature = "LogicalClusterMigration"
+
+	// owner: @wbyatt
+	// alpha: v0.35
+	// Enables ValidatingAdmissionPolicies and MutatingAdmissionPolicies of a consumer workspace for resources bound
+	// through an APIBinding, evaluated after those of the API provider's workspace.
+	ConsumerAdmissionPolicies featuregate.Feature = "ConsumerAdmissionPolicies"
 )
 
 // Re-export upstream feature gates used by kcp server logic so callers import
@@ -160,6 +166,9 @@ var defaultVersionedGenericControlPlaneFeatureGates = map[featuregate.Feature]fe
 	},
 	LogicalClusterMigration: {
 		{Version: version.MustParse("1.32"), Default: false, PreRelease: featuregate.Alpha},
+	},
+	ConsumerAdmissionPolicies: {
+		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	// StorageVersionAPI mirrors the upstream k8s gate; kcp keeps it Alpha/off-by-default.
 	// Must be listed here so kcp's feature gate machinery tracks it and exposes it via --feature-gates.
